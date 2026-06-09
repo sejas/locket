@@ -42,5 +42,9 @@ echo "> verifying signature..."
 codesign --verify --verbose=2 "${APP}"
 codesign --display --verbose=2 "${APP}" 2>&1 | grep -E 'Identifier|Authority' || true
 
+# Double-clickable symlink in ~/Applications (Finder/Launchpad/Spotlight/Dock).
+mkdir -p "${HOME}/Applications"
+ln -sfn "${APP}" "${HOME}/Applications/${APP_NAME}.app"
+
 echo "OK built ${APP}"
-echo "Run: open ${APP}"
+echo "Run: open ${APP}   (or double-click ~/Applications/${APP_NAME}.app)"
