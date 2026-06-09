@@ -17,9 +17,12 @@ struct LocketApp: App {
     @State private var model = AppModel()
 
     var body: some Scene {
-        MenuBarExtra("Locket", systemImage: "clock.badge.checkmark") {
+        MenuBarExtra {
             MenuPopoverView()
                 .environment(model)
+        } label: {
+            // Icon reflects state: tracking = existing checkmark, paused = xmark badge.
+            Image(systemName: model.isPaused ? "clock.badge.xmark" : "clock.badge.checkmark")
         }
         .menuBarExtraStyle(.window)
 
