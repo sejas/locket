@@ -21,8 +21,10 @@ struct ResolvedContext: Sendable {
 /// Everything is best-effort — any failure (no permission, no window, no repo)
 /// degrades to the passed-in Accessibility title.
 actor ContextResolver {
-    // gh PR lookups are slow/networked — cache by "path\nbranch".
-    private var prCache: [String: String] = [:]
+    // gh PR lookups are slow/networked — cache by "path\nbranch" with a TTL so
+    // a PR opened after the first check is picked up eventually.
+    private var prCache: [String: (value: String, at: Date)] = [:]
+    private static let prCacheTTL: TimeInterval = 15 * 60
 
     private static let chromiumBundles: Set<String> = [
         "com.brave.Browser", "com.google.Chrome", "com.google.Chrome.canary",
@@ -30,7 +32,7 @@ actor ContextResolver {
         "com.operasoftware.Opera",
     ]
 
-    func resolve(bundleId: String, axTitle: String?) -> ResolvedContext {
+    func resolve(bundleId: String, axTitle: String?) async -> ResolvedContext {
         if Self.chromiumBundles.contains(bundleId) {
             if let tab = chromiumTab(bundleId: bundleId) {
                 return ResolvedContext(displayTitle: browserDisplay(tab) ?? axTitle, browser: tab)
@@ -40,7 +42,7 @@ actor ContextResolver {
                 return ResolvedContext(displayTitle: browserDisplay(tab) ?? axTitle, browser: tab)
             }
         } else if bundleId == "com.googlecode.iterm2" {
-            if let term = iTermContext() {
+            if let term = await iTermContext() {
                 return ResolvedContext(displayTitle: term, browser: nil)
             }
         }
@@ -87,7 +89,7 @@ actor ContextResolver {
 
     // MARK: - iTerm
 
-    private func iTermContext() -> String? {
+    private func iTermContext() async -> String? {
         let src = """
         tell application id "com.googlecode.iterm2"
             tell current session of current tab of current window
@@ -103,9 +105,9 @@ actor ContextResolver {
         }
 
         var parts: [String] = [abbreviate(path)]
-        if let branch = gitBranch(path: path) {
+        if let branch = await gitBranch(path: path) {
             parts.append("⎇ \(branch)")
-            if let pr = prNumber(path: path, branch: branch) {
+            if let pr = await prNumber(path: path, branch: branch) {
                 parts.append("PR #\(pr)")
             }
         }
@@ -120,28 +122,33 @@ actor ContextResolver {
         return comps.suffix(2).joined(separator: "/")
     }
 
-    private func gitBranch(path: String) -> String? {
-        guard let out = runProcess("/usr/bin/git",
-                                   ["-C", path, "rev-parse", "--abbrev-ref", "HEAD"],
-                                   timeout: 1.5),
+    private func gitBranch(path: String) async -> String? {
+        guard let out = await Self.runProcess("/usr/bin/git",
+                                              ["-C", path, "rev-parse", "--abbrev-ref", "HEAD"],
+                                              timeout: 1.5),
               !out.isEmpty, out != "HEAD" else { return nil }
         return out
     }
 
-    private func prNumber(path: String, branch: String) -> String? {
+    private func prNumber(path: String, branch: String) async -> String? {
         let key = "\(path)\n\(branch)"
-        if let cached = prCache[key] { return cached.isEmpty ? nil : cached }
+        if let cached = prCache[key], Date().timeIntervalSince(cached.at) < Self.prCacheTTL {
+            return cached.value.isEmpty ? nil : cached.value
+        }
         // gh may be in Homebrew; resolve via env.
-        let out = runProcess("/usr/bin/env",
-                             ["gh", "pr", "view", "--json", "number", "--jq", ".number"],
-                             cwd: path, timeout: 2.5)
+        let out = await Self.runProcess("/usr/bin/env",
+                                        ["gh", "pr", "view", "--json", "number", "--jq", ".number"],
+                                        cwd: path, timeout: 2.5)
         let value = (out?.allSatisfy(\.isNumber) == true) ? (out ?? "") : ""
-        prCache[key] = value
+        prCache[key] = (value, Date())
         return value.isEmpty ? nil : value
     }
 
     // MARK: - Subprocess helpers
 
+    /// NOTE: NSAppleScript is documented main-thread-only; running it on this
+    /// actor's executor works in practice and keeps the main thread free.
+    /// Accepted risk — if it ever misbehaves, switch to an `osascript` subprocess.
     private func runAppleScript(_ source: String) -> String? {
         var err: NSDictionary?
         guard let script = NSAppleScript(source: source) else { return nil }
@@ -152,22 +159,36 @@ actor ContextResolver {
         return value
     }
 
-    private func runProcess(_ launch: String, _ args: [String],
-                            cwd: String? = nil, timeout: TimeInterval) -> String? {
+    /// Run a subprocess without blocking the actor: termination via handler +
+    /// continuation, output read concurrently (a full pipe can't deadlock us),
+    /// hard timeout via a detached killer task.
+    private static func runProcess(_ launch: String, _ args: [String],
+                                   cwd: String? = nil, timeout: TimeInterval) async -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: launch)
         p.arguments = args
         if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
         let out = Pipe()
         p.standardOutput = out
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice
+
         do { try p.run() } catch { return nil }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning && Date() < deadline { usleep(20_000) }
-        if p.isRunning { p.terminate(); return nil }
+        // Drain stdout on a background thread so the child never blocks on a full pipe.
+        let reader = Task.detached(priority: .utility) {
+            out.fileHandleForReading.readDataToEndOfFile()
+        }
+        let killer = Task.detached(priority: .utility) { [weak p] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            if let p, p.isRunning { p.terminate() }
+        }
 
-        let data = out.fileHandleForReading.readDataToEndOfFile()
+        let status: Int32 = await withCheckedContinuation { cont in
+            p.terminationHandler = { proc in cont.resume(returning: proc.terminationStatus) }
+        }
+        killer.cancel()
+        let data = await reader.value
+        guard status == 0 else { return nil }
         return String(decoding: data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }

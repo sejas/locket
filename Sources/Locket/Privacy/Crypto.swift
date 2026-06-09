@@ -12,13 +12,15 @@ enum Crypto {
     static let key: SymmetricKey = loadOrCreateKey()
 
     /// Encrypt a string → AES-GCM combined blob. nil/empty in → nil out.
-    static func seal(_ string: String?) -> Data? {
+    /// `key` is parameterized so selfcheck can use an ephemeral key without
+    /// touching the Keychain (which would prompt for unsigned `swift run` binaries).
+    static func seal(_ string: String?, key: SymmetricKey = Crypto.key) -> Data? {
         guard let string, !string.isEmpty else { return nil }
         return try? AES.GCM.seal(Data(string.utf8), using: key).combined
     }
 
     /// Decrypt a combined blob → string. nil/garbage in → nil out.
-    static func open(_ blob: Data?) -> String? {
+    static func open(_ blob: Data?, key: SymmetricKey = Crypto.key) -> String? {
         guard let blob,
               let box = try? AES.GCM.SealedBox(combined: blob),
               let data = try? AES.GCM.open(box, using: key)
@@ -36,11 +38,28 @@ enum Crypto {
     // MARK: - Keychain
 
     private static func loadOrCreateKey() -> SymmetricKey {
-        if let data = readKey() { return SymmetricKey(data: data) }
-        let key = SymmetricKey(size: .bits256)
-        let data = key.withUnsafeBytes { Data($0) }
-        writeKey(data)
-        return key
+        switch readKey() {
+        case .found(let data):
+            return SymmetricKey(data: data)
+        case .notFound:
+            // Genuinely absent — first launch. Create and persist.
+            let key = SymmetricKey(size: .bits256)
+            writeKey(key.withUnsafeBytes { Data($0) })
+            return key
+        case .error(let status):
+            // Transient failure (e.g. keychain locked at login). DO NOT overwrite
+            // the stored key — that would make all existing ciphertext permanently
+            // undecryptable. Use a session-only key; its writes won't decrypt next
+            // launch, but the historical data survives.
+            Log.crypto.error("keychain read failed (\(status)); using session-only key")
+            return SymmetricKey(size: .bits256)
+        }
+    }
+
+    private enum KeyReadResult {
+        case found(Data)
+        case notFound
+        case error(OSStatus)
     }
 
     private static func baseQuery() -> [String: Any] {
@@ -49,13 +68,21 @@ enum Crypto {
          kSecAttrAccount as String: account]
     }
 
-    private static func readKey() -> Data? {
+    private static func readKey() -> KeyReadResult {
         var q = baseQuery()
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
-        return out as? Data
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        switch status {
+        case errSecSuccess:
+            guard let data = out as? Data else { return .error(errSecDecode) }
+            return .found(data)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .error(status)
+        }
     }
 
     private static func writeKey(_ data: Data) {

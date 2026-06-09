@@ -109,6 +109,14 @@ extension Database {
             }
         }
 
+        m.registerMigration("v2_heartbeat") { db in
+            // Heartbeat: the poll tick bumps this on the open row so a crash/quit
+            // can be closed at the last-seen moment instead of next-launch time.
+            try db.alter(table: "app_focus") { t in
+                t.add(column: "last_seen_at", .double)
+            }
+        }
+
         return m
     }
 }

@@ -16,9 +16,11 @@ final class PermissionManager {
     /// take effect a moment after the user toggles the switch.
     func startMonitoring() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        t.tolerance = 1
+        timer = t
     }
 
     func refresh() {

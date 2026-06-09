@@ -61,7 +61,7 @@ NSWorkspace focus + AX title  →  ActivityTracker  →  ActivityStore (async GR
 | `App/AppDelegate.swift` | `--open-dashboard` test harness only (floating NSWindow). Not the production path |
 | `App/AppModel.swift` | `@Observable @MainActor` root state; owns PermissionManager + ActivityTracker; starts collection |
 | `Permissions/PermissionManager.swift` | Accessibility status/request/deep-link; 2s poll |
-| `Collectors/ActivityTracker.swift` | **Core collector.** NSWorkspace activation + 3s poll → resolves context, rotates `app_focus` on (app, resolved-title) change; writes `context_events` for browsers. Latest-wins serialization |
+| `Collectors/ActivityTracker.swift` | **Core collector.** NSWorkspace activation + 3s poll → resolves context, rotates `app_focus` on (app, resolved-title) change; writes `context_events` for browsers. Accuracy invariants: interval never spans sleep/lock/quit/pause/idle or a day boundary; open row heartbeats `last_seen_at`; idle (≥180s no input, via `CGEventSource`, no permission) closes retroactively at last-input and opens an `is_idle` row. Latest-wins serialization with pause/suspend re-checks after every await |
 | `Collectors/ContextResolver.swift` | Off-main `actor`: browser active-tab URL+title (AppleScript), iTerm cwd+git branch+gh PR (subprocess). Best-effort, degrades to AX title. Needs **Automation** permission |
 | `Privacy/Crypto.swift` | CryptoKit AES-GCM seal/open + salted hash; key in Keychain |
 | `Storage/Database.swift` | GRDB `DatabasePool`, app-support path, runs migrator |
@@ -76,7 +76,9 @@ NSWorkspace focus + AX title  →  ActivityTracker  →  ActivityStore (async GR
 ## Schema (SQLite, snake_case)
 
 `app_focus` is the spine (one row per (app, title) span; `ended_at NULL` = ongoing,
-counted to `now` at query time). Others: `context_events` (browser/slack, planned),
+counted to `now` at query time; `last_seen_at` heartbeat bumps every poll so the
+launch-time dangling sweep closes crashed rows at `COALESCE(last_seen_at, started_at)` —
+never at the new launch time). Others: `context_events` (browser/slack, planned),
 `keystroke_buckets` (planned), `captured_text` (opt-in, planned), `projects`,
 `tag_rules`, `app_policies` (per-app capture/denylist), `daily_summaries` (rollups +
 encrypted narrative). Free text → `*_enc` BLOB via `Crypto`; numbers stay cleartext.
@@ -111,9 +113,12 @@ encrypted narrative). Free text → `*_enc` BLOB via `Crypto`; numbers stay clea
 ## Status & next
 
 Done: M0 skeleton, M1 app tracking, M2 (Accessibility only), M3 window titles,
-the Dashboard (Day/Week + expandable per-app detail), and **M6 browser/terminal
+the Dashboard (Day/Week + expandable per-app detail), **M6 browser/terminal
 context** (Brave/Chrome/Edge/Arc/Vivaldi/Opera/Safari URLs + iTerm path/branch/PR
-→ `context_events`). Next per plan: M4 idle/sleep, M5 keystroke metadata
-(CGEventTap + secure-field gate), Slack channel context, an **Automation permission
-flow in the UI**, M7 privacy engine (denylist + redaction), M8 rollups, M10 Claude
-narrative (`claude-opus-4-8`, aggregates only), M11 auto-start + packaging.
+→ `context_events`), and **M4 accuracy round**: sleep/lock/quit/pause/idle interval
+closing, heartbeat + accurate dangling close, midnight rotation, launch/pause race
+fixes, Keychain-safe crypto key handling, deadlock-free subprocess runner, dashboard
+auto-refresh (10s). Next per plan: M5 keystroke metadata (CGEventTap + secure-field
+gate), Slack channel context, an **Automation permission flow in the UI**, M7 privacy
+engine (denylist + redaction), M8 rollups, M10 Claude narrative (`claude-opus-4-8`,
+aggregates only), M11 auto-start + packaging.

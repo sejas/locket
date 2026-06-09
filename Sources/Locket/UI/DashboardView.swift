@@ -23,6 +23,11 @@ struct DashboardView: View {
         .frame(minWidth: 760, minHeight: 520)
         .task(id: "\(model.mode.rawValue)-\(model.date.timeIntervalSince1970)") {
             await model.load()
+            // Keep an open dashboard live: refresh every 10s until mode/date changes.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                await model.load()
+            }
         }
     }
 

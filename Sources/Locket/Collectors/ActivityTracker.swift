@@ -1,12 +1,17 @@
 import Foundation
 import AppKit
 import ApplicationServices
+import CoreGraphics
 
 /// The collection spine: tracks the frontmost app + focused window title and
-/// writes one `app_focus` interval per (app, title) span.
+/// writes one `app_focus` interval per (app, resolved-context) span.
 ///
-/// Event-driven (NSWorkspace activation) plus a short poll so in-app title
-/// changes (browser tabs, switching files) also rotate the interval.
+/// Accuracy invariants:
+/// - An interval never spans sleep, lock, quit, pause, or idle: each of those
+///   closes the open row at the correct boundary moment.
+/// - An interval never crosses a local-day boundary (midnight rotation).
+/// - The open row carries a heartbeat (`last_seen_at`) so a crash is closed at
+///   the last-seen moment, not at next launch.
 @MainActor
 final class ActivityTracker {
     /// A frontmost-app sample before rich context resolution.
@@ -15,6 +20,14 @@ final class ActivityTracker {
         var appName: String
         var pid: Int
         var axTitle: String?
+    }
+
+    /// Everything needed to (re)open an interval for the current context.
+    private struct OpenContext {
+        var bundleId: String
+        var appName: String
+        var pid: Int
+        var title: String?
     }
 
     /// Apps we resolve richer context for (browser URLs, terminal path/branch/PR).
@@ -26,21 +39,32 @@ final class ActivityTracker {
         "com.operasoftware.Opera", "com.apple.Safari", "com.googlecode.iterm2",
     ]
 
+    private static let pollInterval: TimeInterval = 3
+    private static let idleThreshold: TimeInterval = 180
+
     private let store: ActivityStore
     private let permissions: PermissionManager
     private let resolver = ContextResolver()
 
     private var currentId: Int64?
-    private var currentKey: String?     // resolved key: bundle + display title
+    private var currentKey: String?       // resolved key: bundle + display title
+    private var currentDay: String?       // open row's day, for midnight rotation
+    private var currentContext: OpenContext?
+    private var isIdleState = false       // open row is an is_idle row
     private var lastProbe: Probe?
     private var pollTimer: Timer?
+    private var suspended = false         // sleep / lock — poll stopped
+    private var observers: [NSObjectProtocol] = []
 
     // Latest-wins serialization so rapid switches can't reorder DB writes.
     private var rotating = false
     private var queued: (Probe, Double)?
 
     var isPaused = false {
-        didSet { isPaused ? handlePause() : captureNow() }
+        didSet {
+            guard isPaused != oldValue else { return }
+            isPaused ? suspendTracking(at: Date().timeIntervalSince1970) : captureNow()
+        }
     }
 
     init(store: ActivityStore = ActivityStore(), permissions: PermissionManager) {
@@ -49,33 +73,216 @@ final class ActivityTracker {
     }
 
     func start() {
-        // Close anything left open by a previous run (crash/quit).
-        Task { try? await store.closeDanglingIntervals(endedAt: Date().timeIntervalSince1970) }
-
-        let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(self, selector: #selector(activeAppChanged),
-                       name: NSWorkspace.didActivateApplicationNotification, object: nil)
-
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.captureNow() }
+        // Strictly sequential: sweep dangling rows BEFORE the first openInterval,
+        // otherwise the sweep can close the brand-new row at ~0s (launch race).
+        Task { @MainActor in
+            do {
+                try await store.closeDanglingIntervals()
+            } catch {
+                Log.tracker.error("dangling sweep failed: \(error)")
+            }
+            registerObservers()
+            startPollTimer()
+            captureNow()
         }
+    }
+
+    // MARK: - Observers & timer
+
+    private func registerObservers() {
+        let wsnc = NSWorkspace.shared.notificationCenter
+        let dnc = DistributedNotificationCenter.default()
+        let nc = NotificationCenter.default
+
+        func onMain(_ handler: @escaping @MainActor @Sendable () -> Void) -> @Sendable (Notification) -> Void {
+            { _ in Task { @MainActor in handler() } }
+        }
+
+        observers.append(wsnc.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                          object: nil, queue: .main,
+                                          using: onMain { [weak self] in self?.captureNow() }))
+
+        // Sleep / wake — an interval must never span sleep.
+        observers.append(wsnc.addObserver(forName: NSWorkspace.willSleepNotification,
+                                          object: nil, queue: .main,
+                                          using: onMain { [weak self] in self?.suspend() }))
+        observers.append(wsnc.addObserver(forName: NSWorkspace.didWakeNotification,
+                                          object: nil, queue: .main,
+                                          using: onMain { [weak self] in self?.resume() }))
+
+        // Screen lock / unlock (lock without sleep is common).
+        observers.append(dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"),
+                                         object: nil, queue: .main,
+                                         using: onMain { [weak self] in self?.suspend() }))
+        observers.append(dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
+                                         object: nil, queue: .main,
+                                         using: onMain { [weak self] in self?.resume() }))
+
+        // Quit: close synchronously — async Tasks are not guaranteed to run
+        // before process exit.
+        observers.append(nc.addObserver(forName: NSApplication.willTerminateNotification,
+                                        object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closeForTermination() }
+        })
+    }
+
+    private func startPollTimer() {
+        pollTimer?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        t.tolerance = 0.5
+        pollTimer = t
+    }
+
+    // MARK: - Suspend / resume (sleep, lock, pause share the close path)
+
+    private func suspend() {
+        guard !suspended else { return }
+        suspended = true
+        pollTimer?.invalidate()
+        pollTimer = nil
+        suspendTracking(at: Date().timeIntervalSince1970)
+    }
+
+    private func resume() {
+        guard suspended else { return }
+        suspended = false
+        startPollTimer()
         captureNow()
     }
 
-    @objc private func activeAppChanged() { captureNow() }
-
-    private func handlePause() {
-        let now = Date().timeIntervalSince1970
+    /// Close the open interval at `endedAt` and clear tracking state.
+    private func suspendTracking(at endedAt: Double) {
         if let id = currentId {
-            Task { try? await store.closeInterval(id: id, endedAt: now) }
+            Task { [store] in
+                do { try await store.closeInterval(id: id, endedAt: endedAt) }
+                catch { Log.tracker.error("close on suspend failed: \(error)") }
+            }
         }
         currentId = nil
         currentKey = nil
+        currentDay = nil
+        currentContext = nil
+        isIdleState = false
         lastProbe = nil
+        queued = nil
     }
 
+    private func closeForTermination() {
+        guard let id = currentId else { return }
+        do { try store.closeIntervalSync(id: id, endedAt: Date().timeIntervalSince1970) }
+        catch { Log.tracker.error("close on terminate failed: \(error)") }
+        currentId = nil
+    }
+
+    // MARK: - Poll tick
+
+    private func tick() {
+        guard !isPaused, !suspended else { return }
+        let now = Date().timeIntervalSince1970
+
+        // Heartbeat the open row (active or idle) so a crash closes accurately.
+        if let id = currentId {
+            Task { [store] in
+                do { try await store.heartbeat(id: id, at: now) }
+                catch { Log.tracker.error("heartbeat failed: \(error)") }
+            }
+        }
+
+        handleIdleTransitions(now: now)
+        guard !isIdleState else { return }
+
+        rotateAtMidnightIfNeeded(now: now)
+        captureNow()
+    }
+
+    /// System-wide seconds since the last input event (no TCC permission needed).
+    private static func secondsSinceLastInput() -> TimeInterval {
+        guard let anyInput = CGEventType(rawValue: ~0) else {
+            // Fallback: min over common input kinds.
+            return [CGEventType.keyDown, .mouseMoved, .leftMouseDown, .scrollWheel]
+                .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
+                .min() ?? 0
+        }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+    }
+
+    /// Enter idle: close the active row retroactively at the last-input moment
+    /// and open an `is_idle` row from that instant (timeline shows the gap;
+    /// totals exclude it). Exit idle: close the idle row, recapture.
+    private func handleIdleTransitions(now: Double) {
+        let idle = Self.secondsSinceLastInput()
+
+        if !isIdleState, idle >= Self.idleThreshold, let ctx = currentContext {
+            let idleStart = now - idle
+            isIdleState = true
+            let id = currentId
+            currentId = nil
+            currentKey = nil
+            Task { @MainActor [store] in
+                if let id {
+                    do { try await store.closeInterval(id: id, endedAt: idleStart) }
+                    catch { Log.tracker.error("close for idle failed: \(error)") }
+                }
+                let day = DateUtils.dayString(Date(timeIntervalSince1970: idleStart))
+                let idleRow = AppFocus(
+                    id: nil, startedAt: idleStart, endedAt: nil,
+                    bundleId: ctx.bundleId, appName: ctx.appName, pid: ctx.pid,
+                    titleEnc: nil, titleHash: nil,
+                    isIdle: true, projectId: nil, day: day, lastSeenAt: now
+                )
+                // Re-check: user may have unpaused/slept between await points.
+                guard self.isIdleState else { return }
+                self.currentId = try? await store.openInterval(idleRow)
+                self.currentDay = day
+            }
+        } else if isIdleState, idle < Self.idleThreshold {
+            // Input resumed.
+            isIdleState = false
+            if let id = currentId {
+                let endedAt = now - idle
+                Task { [store] in
+                    do { try await store.closeInterval(id: id, endedAt: endedAt) }
+                    catch { Log.tracker.error("close idle row failed: \(error)") }
+                }
+            }
+            currentId = nil
+            currentKey = nil
+            currentDay = nil
+            captureNow()
+        }
+    }
+
+    /// Keep the "interval never crosses a local day" invariant: at the first
+    /// tick past midnight, close at the exact boundary and reopen the same
+    /// context with started_at = boundary.
+    private func rotateAtMidnightIfNeeded(now: Double) {
+        let today = DateUtils.dayString(Date(timeIntervalSince1970: now))
+        guard let openDay = currentDay, openDay != today,
+              let id = currentId, let ctx = currentContext, !rotating else { return }
+
+        let boundary = DateUtils.startOfDay(Date(timeIntervalSince1970: now)).timeIntervalSince1970
+        currentId = nil
+        currentDay = today
+        Task { @MainActor [store] in
+            do { try await store.closeInterval(id: id, endedAt: boundary) }
+            catch { Log.tracker.error("midnight close failed: \(error)") }
+            let row = AppFocus(
+                id: nil, startedAt: boundary, endedAt: nil,
+                bundleId: ctx.bundleId, appName: ctx.appName, pid: ctx.pid,
+                titleEnc: Crypto.seal(ctx.title), titleHash: Crypto.hash(ctx.title),
+                isIdle: false, projectId: nil, day: today, lastSeenAt: boundary
+            )
+            guard !self.isPaused, !self.suspended else { return }
+            self.currentId = try? await store.openInterval(row)
+        }
+    }
+
+    // MARK: - Capture & rotation
+
     func captureNow() {
-        guard !isPaused else { return }
+        guard !isPaused, !suspended, !isIdleState else { return }
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
         let bundle = app.bundleIdentifier ?? "unknown"
         let name = app.localizedName ?? bundle
@@ -103,32 +310,45 @@ final class ActivityTracker {
 
             // Off-main: browser URL via AppleScript, terminal path/branch/PR via git+gh.
             let resolved = await resolver.resolve(bundleId: probe.bundleId, axTitle: probe.axTitle)
+
+            // State may have flipped while resolving (pause, sleep, idle).
+            guard !isPaused, !suspended, !isIdleState else { queued = nil; break }
+
             let display = resolved.displayTitle
             let finalKey = probe.bundleId + "\u{0}" + (display ?? "")
             guard finalKey != currentKey else { continue }   // nothing material changed
 
             if let id = currentId {
-                try? await store.closeInterval(id: id, endedAt: now)
+                do { try await store.closeInterval(id: id, endedAt: now) }
+                catch { Log.tracker.error("close on rotate failed: \(error)") }
             }
             currentId = nil
+            guard !isPaused, !suspended, !isIdleState else { break }
 
             let day = DateUtils.dayString(Date(timeIntervalSince1970: now))
             let focus = AppFocus(
                 id: nil, startedAt: now, endedAt: nil,
                 bundleId: probe.bundleId, appName: probe.appName, pid: probe.pid,
                 titleEnc: Crypto.seal(display), titleHash: Crypto.hash(display),
-                isIdle: false, projectId: nil, day: day
+                isIdle: false, projectId: nil, day: day, lastSeenAt: now
             )
-            let id = try? await store.openInterval(focus)
-            currentId = id
-            currentKey = finalKey
+            do {
+                let id = try await store.openInterval(focus)
+                currentId = id
+                currentKey = finalKey   // only on success, so a failed insert retries
+                currentDay = day
+                currentContext = OpenContext(bundleId: probe.bundleId, appName: probe.appName,
+                                             pid: probe.pid, title: display)
 
-            // Structured browser context (full URL encrypted, host in clear).
-            if let id, let tab = resolved.browser {
-                try? await store.insertContextEvent(
-                    focusId: id, kind: "browser_tab", ts: now, day: day,
-                    urlHost: tab.host, urlEnc: Crypto.seal(tab.url), titleEnc: Crypto.seal(tab.title)
-                )
+                // Structured browser context (full URL encrypted, host in clear).
+                if let tab = resolved.browser {
+                    try? await store.insertContextEvent(
+                        focusId: id, kind: "browser_tab", ts: now, day: day,
+                        urlHost: tab.host, urlEnc: Crypto.seal(tab.url), titleEnc: Crypto.seal(tab.title)
+                    )
+                }
+            } catch {
+                Log.tracker.error("open interval failed: \(error)")
             }
         }
     }

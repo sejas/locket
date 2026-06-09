@@ -17,6 +17,7 @@ struct AppFocus: Codable, FetchableRecord, MutablePersistableRecord {
     var isIdle: Bool
     var projectId: Int64?
     var day: String
+    var lastSeenAt: Double?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -30,6 +31,7 @@ struct AppFocus: Codable, FetchableRecord, MutablePersistableRecord {
         case isIdle = "is_idle"
         case projectId = "project_id"
         case day
+        case lastSeenAt = "last_seen_at"
     }
 
     mutating func didInsert(_ inserted: InsertionSuccess) {

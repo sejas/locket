@@ -33,12 +33,34 @@ struct ActivityStore: Sendable {
         }
     }
 
-    /// Close any intervals left open from a previous run (e.g. a crash/quit).
-    func closeDanglingIntervals(endedAt: Double) async throws {
+    /// Synchronous close, for `applicationWillTerminate` — an async Task is not
+    /// guaranteed to run before process exit.
+    func closeIntervalSync(id: Int64, endedAt: Double) throws {
+        try pool.write { db in
+            try db.execute(
+                sql: "UPDATE app_focus SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
+                arguments: [endedAt, id]
+            )
+        }
+    }
+
+    /// Bump the heartbeat on the open row (cheap WAL write, every poll tick).
+    func heartbeat(id: Int64, at ts: Double) async throws {
         try await pool.write { db in
             try db.execute(
-                sql: "UPDATE app_focus SET ended_at = ? WHERE ended_at IS NULL",
-                arguments: [endedAt, ]
+                sql: "UPDATE app_focus SET last_seen_at = ? WHERE id = ? AND ended_at IS NULL",
+                arguments: [ts, id]
+            )
+        }
+    }
+
+    /// Close any intervals left open from a previous run (crash / force-quit).
+    /// Stamps each at its own last heartbeat (NOT the new launch time), so a
+    /// quit→relaunch gap never counts as activity. Max over-count ≈ one poll period.
+    func closeDanglingIntervals() async throws {
+        try await pool.write { db in
+            try db.execute(
+                sql: "UPDATE app_focus SET ended_at = COALESCE(last_seen_at, started_at) WHERE ended_at IS NULL"
             )
         }
     }

@@ -25,7 +25,7 @@ enum AppColor {
     static func color(for name: String) -> Color {
         var h = 5381
         for b in name.utf8 { h = ((h << 5) &+ h) &+ Int(b) }
-        let hue = Double(abs(h) % 360) / 360.0
+        let hue = Double(h.magnitude % 360) / 360.0   // magnitude: abs(Int.min) traps
         return Color(hue: hue, saturation: 0.55, brightness: 0.85)
     }
 }

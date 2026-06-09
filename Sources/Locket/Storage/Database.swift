@@ -9,7 +9,10 @@ final class Database: Sendable {
     let pool: DatabasePool
     let path: URL
 
-    static let shared = try! Database()
+    static let shared: Database = {
+        do { return try Database() }
+        catch { fatalError("Locket cannot open its database (disk full? permissions?): \(error)") }
+    }()
 
     init() throws {
         let support = try FileManager.default.url(

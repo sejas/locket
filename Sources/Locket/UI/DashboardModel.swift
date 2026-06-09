@@ -110,9 +110,11 @@ final class DashboardModel {
         let now = Date().timeIntervalSince1970
         switch mode {
         case .day:
-            let intervals = (try? await store.dayIntervals(DateUtils.dayString(date))) ?? []
+            let intervals: [AppFocus]
+            do { intervals = try await store.dayIntervals(DateUtils.dayString(date)) }
+            catch { Log.ui.error("day load failed: \(error)"); intervals = [] }
             dayBlocks = intervals.compactMap { iv in
-                guard let id = iv.id else { return nil }
+                guard let id = iv.id, !iv.isIdle else { return nil }   // idle shows as a gap
                 let start = Date(timeIntervalSince1970: iv.startedAt)
                 let end = Date(timeIntervalSince1970: iv.endedAt ?? now)
                 guard end > start else { return nil }
@@ -120,7 +122,8 @@ final class DashboardModel {
             }
         case .week:
             let days = DateUtils.weekDays(containing: date).map { DateUtils.dayString($0) }
-            weekTotals = (try? await store.totals(days: days, now: now)) ?? []
+            do { weekTotals = try await store.totals(days: days, now: now) }
+            catch { Log.ui.error("week load failed: \(error)"); weekTotals = [] }
             detailCache = [:] // week/date changed → stale drill-downs
         }
     }
@@ -135,11 +138,13 @@ final class DashboardModel {
         let dayToLabel = Dictionary(uniqueKeysWithValues:
             zip(days, weekDates.map { weekdayShort($0) }))
 
-        let intervals = (try? await store.intervalsForApp(appName, days: days)) ?? []
+        let intervals: [AppFocus]
+        do { intervals = try await store.intervalsForApp(appName, days: days) }
+        catch { Log.ui.error("detail load failed: \(error)"); intervals = [] }
 
         var titleAgg: [String: (seconds: Double, count: Int)] = [:]
         var dayAgg: [String: Double] = [:]
-        for iv in intervals {
+        for iv in intervals where !iv.isIdle {
             let dur = (iv.endedAt ?? now) - iv.startedAt
             guard dur > 0 else { continue }
             let key = iv.title ?? ""
