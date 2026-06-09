@@ -22,19 +22,20 @@ product/usage. The full design + milestone plan lives at
   across rebuilds. Do not change bundle id (`com.sejas.locket`) or the identity.
 - **App must be non-sandboxed** (CGEventTap + cross-app AX need it). ⇒ no App Store.
 - **Repo is under iCloud Desktop&Documents sync** — the fileprovider daemon
-  re-adds `com.apple.FinderInfo` xattrs and races `codesign`. The build script
-  retries sign 5× with `xattr -cr`; that's expected, not a bug.
+  re-adds `com.apple.FinderInfo` xattrs and races `codesign`. Fix: the build
+  outputs to `~/.locket/build` (home root, outside that sync), so signing is
+  clean. Don't move the build back into the repo tree.
 
 ## Build / run / verify
 
 ```bash
-./scripts/build-app.sh debug                # build + assemble + sign → build/Locket.app
-open build/Locket.app                        # run (menubar, no Dock icon)
+./scripts/build-app.sh debug                # build + assemble + sign → ~/.locket/build/Locket.app
+open ~/.locket/build/Locket.app                        # run (menubar, no Dock icon)
 swift run Locket --selfcheck                 # verification gate (exits non-zero on fail)
 swift build -c debug                         # compile only
 
 # Dashboard headless (screenshots/automation):
-open -n build/Locket.app --args --open-dashboard [--dashboard-week]
+open -n ~/.locket/build/Locket.app --args --open-dashboard [--dashboard-week]
 ```
 
 Inspect data: `sqlite3 ~/Library/Application\ Support/Locket/locket.sqlite`.
@@ -60,7 +61,8 @@ NSWorkspace focus + AX title  →  ActivityTracker  →  ActivityStore (async GR
 | `App/AppDelegate.swift` | `--open-dashboard` test harness only (floating NSWindow). Not the production path |
 | `App/AppModel.swift` | `@Observable @MainActor` root state; owns PermissionManager + ActivityTracker; starts collection |
 | `Permissions/PermissionManager.swift` | Accessibility status/request/deep-link; 2s poll |
-| `Collectors/ActivityTracker.swift` | **Core collector.** NSWorkspace activation + 3s poll → rotates `app_focus` intervals on (app, title) change. AX title read. Latest-wins write serialization |
+| `Collectors/ActivityTracker.swift` | **Core collector.** NSWorkspace activation + 3s poll → resolves context, rotates `app_focus` on (app, resolved-title) change; writes `context_events` for browsers. Latest-wins serialization |
+| `Collectors/ContextResolver.swift` | Off-main `actor`: browser active-tab URL+title (AppleScript), iTerm cwd+git branch+gh PR (subprocess). Best-effort, degrades to AX title. Needs **Automation** permission |
 | `Privacy/Crypto.swift` | CryptoKit AES-GCM seal/open + salted hash; key in Keychain |
 | `Storage/Database.swift` | GRDB `DatabasePool`, app-support path, runs migrator |
 | `Storage/Migrations.swift` | `v1_schema` — all 8 tables. **Referenced tables created first** (no forward FKs) |
@@ -97,14 +99,21 @@ encrypted narrative). Free text → `*_enc` BLOB via `Crypto`; numbers stay clea
 
 - AX grant needs an **app relaunch** to take effect.
 - Window titles are `nil` until Accessibility is granted — expected.
+- **Browser URLs / iTerm context need Automation.** First AppleScript to a target
+  shows "Locket wants to control X". Until allowed, ContextResolver returns nil and
+  falls back to AX title. Not yet surfaced in the menubar UI (no Automation status dot).
+- iTerm `session.path` needs Shell Integration; gh PR needs `gh` installed + authed.
 - The `--open-dashboard` flag uses an AppKit `NSHostingView` window (test only).
   The real path is the menubar "Open Dashboard" button → SwiftUI `Window` scene.
-- Don't commit/stage (user rule). Don't post reviews online.
+- Global no-commit rule applies UNLESS the user explicitly asks (they did for the
+  initial commit). Don't push (no remote yet). Don't post reviews online.
 
 ## Status & next
 
 Done: M0 skeleton, M1 app tracking, M2 (Accessibility only), M3 window titles,
-plus the Dashboard (brought forward). Next per plan: M4 idle/sleep, M5 keystroke
-metadata (CGEventTap + secure-field gate), M6 browser (Chrome+Safari+Arc/Brave/Edge)
-& Slack context, M7 privacy engine, M8 rollups, M10 Claude narrative (`claude-opus-4-8`,
-aggregates only), M11 auto-start + packaging. M9 dashboard is largely built.
+the Dashboard (Day/Week + expandable per-app detail), and **M6 browser/terminal
+context** (Brave/Chrome/Edge/Arc/Vivaldi/Opera/Safari URLs + iTerm path/branch/PR
+→ `context_events`). Next per plan: M4 idle/sleep, M5 keystroke metadata
+(CGEventTap + secure-field gate), Slack channel context, an **Automation permission
+flow in the UI**, M7 privacy engine (denylist + redaction), M8 rollups, M10 Claude
+narrative (`claude-opus-4-8`, aggregates only), M11 auto-start + packaging.

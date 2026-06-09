@@ -18,9 +18,13 @@ into the optional LLM narrative.
 
 - Active app + focus-duration tracking via `NSWorkspace` (**zero permissions**)
 - Window titles via the Accessibility API (degrades to app-name-only if not granted)
-- Encrypted-at-rest titles (AES-GCM, key in Keychain)
+- **Browser URLs** — active-tab URL + title for Brave / Chrome / Edge / Arc /
+  Vivaldi / Opera / Safari (full URL encrypted, host in clear)
+- **iTerm context** — working directory + git branch + GitHub PR number
+- Encrypted-at-rest titles/URLs (AES-GCM, key in Keychain)
 - **Dashboard**: Day timeline (Gantt) + Week stacked bars + per-app totals, with
-  date navigation (prev/next, Today, calendar jump)
+  date navigation (prev/next, Today, calendar jump). "Time by app" rows **expand**
+  into per-window-title and per-day breakdowns
 - Live Accessibility permission status + Grant flow in the menubar
 
 Planned (see `plan` / milestones in `CLAUDE.md`): idle/sleep handling, keystroke
@@ -33,7 +37,7 @@ No Xcode required — builds with the Swift toolchain (Command Line Tools).
 
 ```bash
 ./scripts/build-app.sh debug   # swift build → assemble .app → codesign (self-signed "Locket Dev")
-open build/Locket.app          # launch — menubar app, no Dock icon
+open ~/.locket/build/Locket.app          # launch — menubar app, no Dock icon
 ```
 
 Menubar dropdown: collection status, Accessibility permission + **Grant**,
@@ -53,8 +57,8 @@ swift run Locket --selfcheck   # migrations + DB open; exits non-zero on failure
 Dashboard headless (for screenshots/automation):
 
 ```bash
-open -n build/Locket.app --args --open-dashboard                  # Day view
-open -n build/Locket.app --args --open-dashboard --dashboard-week # Week view
+open -n ~/.locket/build/Locket.app --args --open-dashboard                  # Day view
+open -n ~/.locket/build/Locket.app --args --open-dashboard --dashboard-week # Week view
 ```
 
 ## Your data
@@ -82,8 +86,11 @@ rm "$HOME/Library/Application Support/Locket/locket.sqlite"   # recreated on nex
 | Permission | Used for | Without it |
 |---|---|---|
 | Accessibility | window titles | blocks labeled by app only |
+| Automation | browser URLs + iTerm context | window-title fallback |
 | Input Monitoring | keystroke metadata *(planned)* | keyboard collector off |
-| Automation | browser tab URLs *(planned)* | window-title fallback |
+
+Automation prompts the first time Locket scripts a browser/iTerm ("Locket wants
+to control X") — click **Allow**. Until then those blocks fall back to titles.
 
 A self-signed dev cert (`Locket Dev`) keeps TCC grants stable across rebuilds.
 Screen Recording is deliberately **not** used.
