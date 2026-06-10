@@ -70,7 +70,7 @@ NSWorkspace focus + AX title  →  ActivityTracker  →  ActivityStore (async GR
 | `Storage/ActivityStore.swift` | Async read/write: open/close intervals, day intervals, week totals |
 | `UI/DashboardModel.swift` | `@Observable` Day/Week state, date nav, derived totals |
 | `UI/DashboardView.swift` | Swift Charts: Day Gantt (`BarMark xStart/xEnd`), Week stacked bars + totals |
-| `UI/MenuPopoverView.swift` | Menubar dropdown |
+| `UI/MenuPopoverView.swift` | Menubar dropdown; today + this-week active totals (one week query per open) |
 | `Support/{DateUtils,Format}.swift` | local-day strings, Monday-week, duration/time formatting, per-app color |
 
 ## Schema (SQLite, snake_case)
@@ -114,8 +114,10 @@ encrypted narrative). Free text → `*_enc` BLOB via `Crypto`; numbers stay clea
   only after that read succeeds, so it inherits the settled grant.
 - The `--open-dashboard` flag uses an AppKit `NSHostingView` window (test only).
   The real path is the menubar "Open Dashboard" button → SwiftUI `Window` scene.
-- Global no-commit rule applies UNLESS the user explicitly asks (they did for the
-  initial commit). Don't push (no remote yet). Don't post reviews online.
+- Global no-commit rule applies UNLESS the user explicitly asks. Public remote
+  exists: `github.com/sejas/locket` — commit/push only on explicit request.
+  Don't post reviews online. A PreToolUse hook caps commit messages at 75 chars
+  total, so commits are subject-only; split work into atomic commits instead.
 
 ## Status & next
 
@@ -125,7 +127,11 @@ context** (Brave/Chrome/Edge/Arc/Vivaldi/Opera/Safari URLs + iTerm path/branch/P
 → `context_events`), and **M4 accuracy round**: sleep/lock/quit/pause/idle interval
 closing, heartbeat + accurate dangling close, midnight rotation, launch/pause race
 fixes, Keychain-safe crypto key handling, deadlock-free subprocess runner, dashboard
-auto-refresh (10s). Next per plan: M5 keystroke metadata (CGEventTap + secure-field
+auto-refresh (10s), in-process `.git/HEAD` branch read (ended the Documents TCC
+prompt loop), hour-clamped day-chart domain, cancellation-safe dashboard loads
+(a dying `.task` must never wipe state a newer one loaded), view-only
+`--open-dashboard` harness instances, active-hours totals (menubar popover +
+week header). Next per plan: M5 keystroke metadata (CGEventTap + secure-field
 gate), Slack channel context, an **Automation permission flow in the UI**, M7 privacy
 engine (denylist + redaction), M8 rollups, M10 Claude narrative (`claude-opus-4-8`,
 aggregates only), M11 auto-start + packaging.

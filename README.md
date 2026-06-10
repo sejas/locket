@@ -21,15 +21,22 @@ into the optional LLM narrative.
 - **Browser URLs** — active-tab URL + title for Brave / Chrome / Edge / Arc /
   Vivaldi / Opera / Safari (full URL encrypted, host in clear)
 - **iTerm context** — working directory + git branch + GitHub PR number
+  (branch read in-process from `.git/HEAD`, no `git` subprocess)
+- **Accurate intervals** — a span never crosses sleep, lock, quit, pause,
+  idle (≥3 min without input), or midnight; crash recovery closes rows at the
+  last 30s heartbeat, not at next launch
 - Encrypted-at-rest titles/URLs (AES-GCM, key in Keychain)
-- **Dashboard**: Day timeline (Gantt) + Week stacked bars + per-app totals, with
-  date navigation (prev/next, Today, calendar jump). "Time by app" rows **expand**
-  into per-window-title and per-day breakdowns
+- **Dashboard**: Day timeline (Gantt, zoomed to active hours) + Week stacked
+  bars + per-app totals, auto-refreshing every 10s, with date navigation
+  (prev/next, Today, calendar jump). "Time by app" rows **expand** into
+  per-window-title and per-day breakdowns
+- **Active-time at a glance** — today + this-week totals in the menubar
+  dropdown; week total in the dashboard header
 - Live Accessibility permission status + Grant flow in the menubar
 
-Planned (see `plan` / milestones in `CLAUDE.md`): idle/sleep handling, keystroke
-metadata, browser/Slack context, privacy engine (denylist + redaction), daily
-rollups, and the optional Claude summary.
+Planned (see milestones in `CLAUDE.md`): keystroke metadata, Slack channel
+context, an Automation-permission status in the menubar, privacy engine
+(denylist + redaction), daily rollups, and the optional Claude summary.
 
 ## Build & run
 
@@ -75,6 +82,12 @@ Free-text columns (titles, URLs, raw text) are stored AES-GCM-encrypted in `*_en
 BLOB columns; the 256-bit key lives in the login Keychain
 (`com.sejas.locket.dbkey`). Numeric/aggregate columns stay cleartext for fast SQL.
 
+The database can't leak by accident: it lives outside any iCloud-synced folder
+(`~/Library` is excluded from Desktop & Documents sync), Locket contains no
+network code, and `~/Library` permissions block other user accounts. Even a
+copied file reveals only metadata (app names, timestamps, hosts) — titles and
+URLs need the Keychain key to decrypt.
+
 Wipe everything and start fresh:
 
 ```bash
@@ -87,6 +100,7 @@ rm "$HOME/Library/Application Support/Locket/locket.sqlite"   # recreated on nex
 |---|---|---|
 | Accessibility | window titles | blocks labeled by app only |
 | Automation | browser URLs + iTerm context | window-title fallback |
+| Files & Folders (Documents/Desktop) | git branch when an iTerm repo lives there | branch omitted |
 | Input Monitoring | keystroke metadata *(planned)* | keyboard collector off |
 
 Automation prompts the first time Locket scripts a browser/iTerm ("Locket wants
@@ -94,3 +108,12 @@ to control X") — click **Allow**. Until then those blocks fall back to titles.
 
 A self-signed dev cert (`Locket Dev`) keeps TCC grants stable across rebuilds.
 Screen Recording is deliberately **not** used.
+
+The Files & Folders prompt appears once, the first time iTerm's working
+directory sits inside a protected folder — Locket reads `.git/HEAD` in-process
+precisely so that one answer sticks (a spawned `git` killed by a timeout would
+discard it and re-prompt forever).
+
+## License
+
+[MIT](LICENSE)
