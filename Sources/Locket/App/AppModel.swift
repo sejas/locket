@@ -20,6 +20,11 @@ final class AppModel {
         self.database = database
         self.tracker = ActivityTracker(permissions: permissions)
         permissions.startMonitoring()
-        tracker.start()
+        // A `--open-dashboard` process is a second, view-only instance (test
+        // harness). It must NOT collect: its launch sweep would close the live
+        // instance's open row and the two would double-write intervals.
+        if !CommandLine.arguments.contains("--open-dashboard") {
+            tracker.start()
+        }
     }
 }
