@@ -70,10 +70,27 @@ final class DashboardModel {
     // MARK: - Derived
 
     var dayBounds: ClosedRange<Date> {
-        if let first = dayBlocks.first?.start, let last = dayBlocks.map(\.end).max(), first < last {
-            return first...last
-        }
-        return DateUtils.startOfDay(date)...DateUtils.endOfDay(date)
+        Self.dayDomain(firstStart: dayBlocks.map(\.start).min(),
+                       lastEnd: dayBlocks.map(\.end).max(),
+                       day: date, now: Date())
+    }
+
+    /// Chart x-domain: zoom to the active part of the day, clamped to whole
+    /// hours so sparse data (e.g. one minute just after midnight) can't blow
+    /// tiny blocks across the full width. Today's domain always reaches `now`
+    /// so the not-yet-lived part of the zoomed window reads as empty space.
+    nonisolated static func dayDomain(firstStart: Date?, lastEnd: Date?,
+                                      day: Date, now: Date) -> ClosedRange<Date> {
+        let sod = DateUtils.startOfDay(day)
+        let eod = DateUtils.endOfDay(day)
+        guard let firstStart, let lastEnd else { return sod...eod }
+        let cal = Calendar.current
+        let lower = max(sod, cal.dateInterval(of: .hour, for: firstStart)?.start ?? sod)
+        let isToday = DateUtils.dayString(day) == DateUtils.dayString(now)
+        let target = isToday ? max(lastEnd, now) : lastEnd
+        let rawUpper = cal.dateInterval(of: .hour, for: target)?.end ?? eod
+        let upper = min(eod, max(rawUpper, lower.addingTimeInterval(3600)))
+        return lower...(upper > lower ? upper : eod)
     }
 
     var dayActiveSeconds: Double { dayBlocks.reduce(0) { $0 + $1.duration } }
@@ -98,20 +115,30 @@ final class DashboardModel {
             .sorted { $0.seconds > $1.seconds }
     }
 
+    // Cached: DateFormatter init is expensive and this runs per chart render.
+    private static let weekdayShortFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "EEE d"; return f
+    }()
+
     private func weekdayShort(_ date: Date) -> String {
-        let f = DateFormatter(); f.dateFormat = "EEE d"; return f.string(from: date)
+        Self.weekdayShortFormatter.string(from: date)
     }
 
     // MARK: - Load
 
     func load() async {
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            Log.ui.info("load done: mode=\(self.mode.rawValue) day=\(self.dayBlocks.count) week=\(self.weekTotals.count)")
+        }
         let now = Date().timeIntervalSince1970
         switch mode {
         case .day:
             let intervals: [AppFocus]
             do { intervals = try await store.dayIntervals(DateUtils.dayString(date)) }
+            // Cancelled = a newer task owns the state now — leave it untouched.
+            catch is CancellationError { return }
             catch { Log.ui.error("day load failed: \(error)"); intervals = [] }
             dayBlocks = intervals.compactMap { iv in
                 guard let id = iv.id, !iv.isIdle else { return nil }   // idle shows as a gap
@@ -123,6 +150,7 @@ final class DashboardModel {
         case .week:
             let days = DateUtils.weekDays(containing: date).map { DateUtils.dayString($0) }
             do { weekTotals = try await store.totals(days: days, now: now) }
+            catch is CancellationError { return }
             catch { Log.ui.error("week load failed: \(error)"); weekTotals = [] }
             detailCache = [:] // week/date changed → stale drill-downs
         }
@@ -140,6 +168,8 @@ final class DashboardModel {
 
         let intervals: [AppFocus]
         do { intervals = try await store.intervalsForApp(appName, days: days) }
+        // Don't cache an empty detail just because the row collapsed mid-load.
+        catch is CancellationError { return }
         catch { Log.ui.error("detail load failed: \(error)"); intervals = [] }
 
         var titleAgg: [String: (seconds: Double, count: Int)] = [:]

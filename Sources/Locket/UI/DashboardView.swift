@@ -22,11 +22,15 @@ struct DashboardView: View {
         .padding(16)
         .frame(minWidth: 760, minHeight: 520)
         .task(id: "\(model.mode.rawValue)-\(model.date.timeIntervalSince1970)") {
-            await model.load()
-            // Keep an open dashboard live: refresh every 10s until mode/date changes.
+            // Keep an open dashboard live: refresh every 10s until mode/date
+            // changes (the id change cancels and restarts this task).
+            // Load-then-sleep, NOT sleep-then-load: when cancellation lands in
+            // the sleep, the swallowed error must lead to the loop check — a
+            // trailing load() would run already-cancelled, throw inside the DB
+            // read, and wipe the state the replacement task just filled.
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
                 await model.load()
+                try? await Task.sleep(for: .seconds(10))
             }
         }
     }
@@ -59,14 +63,19 @@ struct DashboardView: View {
         }
     }
 
+    @MainActor private static let dayTitleFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "EEEE, MMM d"; return f
+    }()
+    @MainActor private static let weekTitleFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "MMM d"; return f
+    }()
+
     private var rangeTitle: String {
-        let f = DateFormatter()
         if model.mode == .day {
-            f.dateFormat = "EEEE, MMM d"
-            return f.string(from: model.date)
+            return Self.dayTitleFormatter.string(from: model.date)
         } else {
             let days = DateUtils.weekDays(containing: model.date)
-            f.dateFormat = "MMM d"
+            let f = Self.weekTitleFormatter
             return "\(f.string(from: days.first!)) – \(f.string(from: days.last!))"
         }
     }
