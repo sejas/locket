@@ -41,6 +41,13 @@ final class ActivityTracker {
 
     private static let pollInterval: TimeInterval = 3
     private static let idleThreshold: TimeInterval = 180
+    /// Heartbeat every Nth tick (30s): a durable write per tick kept the disk
+    /// from ever idling; the crash-close over-count bound becomes ~30s.
+    private static let heartbeatEveryTicks = 10
+    /// Re-resolve an unchanged resolvable probe every Nth tick (9s): browser
+    /// AppleScript + iTerm reads are cross-process work, not per-tick work.
+    /// Probe changes (app/title switch) still resolve immediately.
+    private static let reResolveEveryTicks = 3
 
     private let store: ActivityStore
     private let permissions: PermissionManager
@@ -53,6 +60,7 @@ final class ActivityTracker {
     private var isIdleState = false       // open row is an is_idle row
     private var lastProbe: Probe?
     private var pollTimer: Timer?
+    private var tickCount = 0             // paces heartbeat + re-resolve cadence
     private var suspended = false         // sleep / lock — poll stopped
     private var observers: [NSObjectProtocol] = []
 
@@ -180,10 +188,12 @@ final class ActivityTracker {
 
     private func tick() {
         guard !isPaused, !suspended else { return }
+        tickCount &+= 1
         let now = Date().timeIntervalSince1970
 
         // Heartbeat the open row (active or idle) so a crash closes accurately.
-        if let id = currentId {
+        // Every Nth tick only — each heartbeat is a durable WAL commit.
+        if let id = currentId, tickCount % Self.heartbeatEveryTicks == 0 {
             Task { [store] in
                 do { try await store.heartbeat(id: id, at: now) }
                 catch { Log.tracker.error("heartbeat failed: \(error)") }
@@ -292,9 +302,11 @@ final class ActivityTracker {
             : nil
         let probe = Probe(bundleId: bundle, appName: name, pid: pid, axTitle: axTitle)
 
-        // Resolvable apps re-resolve every poll (URL/dir can change with no app/title change).
-        let resolvable = Self.resolvableBundles.contains(bundle)
-        guard probe != lastProbe || resolvable else { return }
+        // Resolvable apps re-resolve on a slower cadence (URL/dir can change
+        // with no app/title change); probe changes always resolve immediately.
+        let reResolve = Self.resolvableBundles.contains(bundle)
+            && tickCount % Self.reResolveEveryTicks == 0
+        guard probe != lastProbe || reResolve else { return }
         lastProbe = probe
 
         queued = (probe, Date().timeIntervalSince1970)
@@ -359,6 +371,9 @@ final class ActivityTracker {
     /// Returns nil for apps that refuse AX or expose no title — a normal, frequent state.
     static func focusedWindowTitle(pid: pid_t) -> String? {
         let appEl = AXUIElementCreateApplication(pid)
+        // Default AX messaging timeout is ~6s; a hung frontmost app would stall
+        // our main thread for two calls' worth. Cap it.
+        AXUIElementSetMessagingTimeout(appEl, 0.5)
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
               let winRef else { return nil }

@@ -13,9 +13,12 @@ final class PermissionManager {
     private var timer: Timer?
 
     /// Poll grant state — TCC can flip while the app runs, and grants often
-    /// take effect a moment after the user toggles the switch.
+    /// take effect a moment after the user toggles the switch. Stops once
+    /// granted: revocation requires a relaunch to matter anyway, and a forever
+    /// 2s timer is a needless wakeup source.
     func startMonitoring() {
         refresh()
+        guard !accessibilityTrusted else { return }
         let t = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -25,6 +28,10 @@ final class PermissionManager {
 
     func refresh() {
         accessibilityTrusted = AXIsProcessTrusted()
+        if accessibilityTrusted {
+            timer?.invalidate()
+            timer = nil
+        }
     }
 
     /// Show the system Accessibility prompt (adds Locket to the list, unchecked).

@@ -117,6 +117,12 @@ extension Database {
             }
         }
 
+        m.registerMigration("v3_open_row_index") { db in
+            // Partial index: the launch-time dangling sweep matches only open
+            // rows; without this it scans the whole ever-growing table.
+            try db.execute(sql: "CREATE INDEX idx_focus_open ON app_focus(ended_at) WHERE ended_at IS NULL")
+        }
+
         return m
     }
 }

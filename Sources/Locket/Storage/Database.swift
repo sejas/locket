@@ -24,6 +24,12 @@ final class Database: Sendable {
 
         var config = Configuration()
         config.foreignKeysEnabled = true
+        // WAL default is synchronous=FULL — an fsync per commit, i.e. per
+        // heartbeat. NORMAL is durable-enough for WAL (sync on checkpoint)
+        // and lets the disk idle.
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+        }
         self.pool = try DatabasePool(path: path.path, configuration: config)
         try Self.migrator.migrate(pool)
     }
