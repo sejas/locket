@@ -26,6 +26,15 @@ actor ContextResolver {
     private var prCache: [String: (value: String, at: Date)] = [:]
     private static let prCacheTTL: TimeInterval = 15 * 60
 
+    // Branch reads are cheap (one small file) but still cached so an iTerm
+    // poll doesn't stat the filesystem every 3s.
+    private var branchCache: [String: (value: String?, at: Date)] = [:]
+    private static let branchCacheTTL: TimeInterval = 15
+
+    // Compiled-once AppleScript per target — NSAppleScript(source:) recompiles
+    // on every init, which is pure waste on a 3s poll.
+    private var scriptCache: [String: NSAppleScript] = [:]
+
     private static let chromiumBundles: Set<String> = [
         "com.brave.Browser", "com.google.Chrome", "com.google.Chrome.canary",
         "com.microsoft.edgemac", "company.thebrowser.Browser", "com.vivaldi.Vivaldi",
@@ -64,7 +73,7 @@ actor ContextResolver {
             return (title of theTab) & "\\n" & (URL of theTab)
         end tell
         """
-        return parseTab(runAppleScript(src))
+        return parseTab(runAppleScript(key: bundleId, src))
     }
 
     private func safariTab() -> BrowserTab? {
@@ -74,7 +83,7 @@ actor ContextResolver {
             return (name of front document) & "\\n" & (URL of front document)
         end tell
         """
-        return parseTab(runAppleScript(src))
+        return parseTab(runAppleScript(key: "com.apple.Safari", src))
     }
 
     private func parseTab(_ raw: String?) -> BrowserTab? {
@@ -97,7 +106,8 @@ actor ContextResolver {
             end tell
         end tell
         """
-        guard var path = runAppleScript(src), !path.isEmpty, path != "Unknown" else { return nil }
+        guard var path = runAppleScript(key: "com.googlecode.iterm2", src),
+              !path.isEmpty, path != "Unknown" else { return nil }
         path = (path as NSString).expandingTildeInPath
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
@@ -105,7 +115,7 @@ actor ContextResolver {
         }
 
         var parts: [String] = [abbreviate(path)]
-        if let branch = await gitBranch(path: path) {
+        if let branch = gitBranch(path: path) {
             parts.append("⎇ \(branch)")
             if let pr = await prNumber(path: path, branch: branch) {
                 parts.append("PR #\(pr)")
@@ -122,12 +132,61 @@ actor ContextResolver {
         return comps.suffix(2).joined(separator: "/")
     }
 
-    private func gitBranch(path: String) async -> String? {
-        guard let out = await Self.runProcess("/usr/bin/git",
-                                              ["-C", path, "rev-parse", "--abbrev-ref", "HEAD"],
-                                              timeout: 1.5),
-              !out.isEmpty, out != "HEAD" else { return nil }
-        return out
+    /// Branch via an in-process read of `.git/HEAD` — deliberately NOT a `git`
+    /// subprocess. When the cwd is under a TCC-protected folder (~/Documents,
+    /// ~/Desktop, ~/Downloads), the first access shows a consent dialog that
+    /// blocks the accessing process. A spawned `git` was killed by our timeout
+    /// before the user could answer, so the choice was never persisted and every
+    /// poll re-prompted in a loop. An in-process read stays alive through the
+    /// dialog, the answer sticks, and the prompt appears exactly once.
+    private func gitBranch(path: String) -> String? {
+        if let cached = branchCache[path], Date().timeIntervalSince(cached.at) < Self.branchCacheTTL {
+            return cached.value
+        }
+        let value = Self.gitHeadBranch(at: path)
+        branchCache = branchCache.filter { Date().timeIntervalSince($0.value.at) < Self.branchCacheTTL }
+        branchCache[path] = (value, Date())
+        return value
+    }
+
+    /// Walk up from `path` to the repo root (like `git -C path`) and read HEAD.
+    static func gitHeadBranch(at path: String) -> String? {
+        var dir = URL(fileURLWithPath: path).standardizedFileURL
+        for _ in 0..<64 {
+            if let head = headContents(gitEntry: dir.appendingPathComponent(".git")) {
+                return parseGitHead(head)
+            }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { return nil }
+            dir = parent
+        }
+        return nil
+    }
+
+    private static func headContents(gitEntry: URL) -> String? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: gitEntry.path, isDirectory: &isDir) else { return nil }
+        var gitDir = gitEntry
+        if !isDir.boolValue {
+            // Worktree / submodule: `.git` is a file "gitdir: <path>".
+            guard let line = try? String(contentsOf: gitEntry, encoding: .utf8),
+                  line.hasPrefix("gitdir:") else { return nil }
+            let raw = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            gitDir = raw.hasPrefix("/")
+                ? URL(fileURLWithPath: raw)
+                : gitEntry.deletingLastPathComponent().appendingPathComponent(raw).standardizedFileURL
+        }
+        return try? String(contentsOf: gitDir.appendingPathComponent("HEAD"), encoding: .utf8)
+    }
+
+    /// "ref: refs/heads/foo" → "foo"; detached HEAD (raw sha) → nil.
+    static func parseGitHead(_ head: String) -> String? {
+        let line = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("ref:") else { return nil }
+        let ref = line.dropFirst(4).trimmingCharacters(in: .whitespaces)
+        let prefix = "refs/heads/"
+        guard ref.hasPrefix(prefix), ref.count > prefix.count else { return nil }
+        return String(ref.dropFirst(prefix.count))
     }
 
     private func prNumber(path: String, branch: String) async -> String? {
@@ -135,11 +194,14 @@ actor ContextResolver {
         if let cached = prCache[key], Date().timeIntervalSince(cached.at) < Self.prCacheTTL {
             return cached.value.isEmpty ? nil : cached.value
         }
-        // gh may be in Homebrew; resolve via env.
+        // gh may be in Homebrew; resolve via env. Safe TCC-wise: we only get
+        // here after the in-process HEAD read succeeded, so folder access is
+        // already settled and the child won't trigger a consent dialog.
         let out = await Self.runProcess("/usr/bin/env",
                                         ["gh", "pr", "view", "--json", "number", "--jq", ".number"],
                                         cwd: path, timeout: 2.5)
         let value = (out?.allSatisfy(\.isNumber) == true) ? (out ?? "") : ""
+        prCache = prCache.filter { Date().timeIntervalSince($0.value.at) < Self.prCacheTTL }
         prCache[key] = (value, Date())
         return value.isEmpty ? nil : value
     }
@@ -149,9 +211,16 @@ actor ContextResolver {
     /// NOTE: NSAppleScript is documented main-thread-only; running it on this
     /// actor's executor works in practice and keeps the main thread free.
     /// Accepted risk — if it ever misbehaves, switch to an `osascript` subprocess.
-    private func runAppleScript(_ source: String) -> String? {
+    private func runAppleScript(key: String, _ source: String) -> String? {
+        let script: NSAppleScript
+        if let cached = scriptCache[key] {
+            script = cached
+        } else {
+            guard let fresh = NSAppleScript(source: source) else { return nil }
+            scriptCache[key] = fresh
+            script = fresh
+        }
         var err: NSDictionary?
-        guard let script = NSAppleScript(source: source) else { return nil }
         let result = script.executeAndReturnError(&err)
         if err != nil { return nil }
         guard let value = result.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
