@@ -60,9 +60,9 @@ NSWorkspace focus + AX title  →  ActivityTracker  →  ActivityStore (async GR
 | `App/LocketApp.swift` | `@main` entry; intercepts `--selfcheck`; MenuBarExtra + Dashboard `Window` scene |
 | `App/AppDelegate.swift` | `--open-dashboard` test harness only (floating NSWindow). Not the production path |
 | `App/AppModel.swift` | `@Observable @MainActor` root state; owns PermissionManager + ActivityTracker; starts collection |
-| `Permissions/PermissionManager.swift` | Accessibility status/request/deep-link; 2s poll |
-| `Collectors/ActivityTracker.swift` | **Core collector.** NSWorkspace activation + 3s poll → resolves context, rotates `app_focus` on (app, resolved-title) change; writes `context_events` for browsers. Accuracy invariants: interval never spans sleep/lock/quit/pause/idle or a day boundary; open row heartbeats `last_seen_at`; idle (≥180s no input, via `CGEventSource`, no permission) closes retroactively at last-input and opens an `is_idle` row. Latest-wins serialization with pause/suspend re-checks after every await |
-| `Collectors/ContextResolver.swift` | Off-main `actor`: browser active-tab URL+title (AppleScript), iTerm cwd+git branch+gh PR (subprocess). Best-effort, degrades to AX title. Needs **Automation** permission |
+| `Permissions/PermissionManager.swift` | Accessibility status/request/deep-link; 2s poll, stops once granted |
+| `Collectors/ActivityTracker.swift` | **Core collector.** NSWorkspace activation + 3s poll → resolves context, rotates `app_focus` on (app, resolved-title) change; writes `context_events` for browsers. Accuracy invariants: interval never spans sleep/lock/quit/pause/idle or a day boundary; open row heartbeats `last_seen_at` every 10th tick (30s); idle (≥180s no input, via `CGEventSource`, no permission) closes retroactively at last-input and opens an `is_idle` row. Latest-wins serialization with pause/suspend re-checks after every await. Unchanged browser/iTerm probes re-resolve every 3rd tick (9s), probe changes immediately |
+| `Collectors/ContextResolver.swift` | Off-main `actor`: browser active-tab URL+title (compiled-once AppleScript), iTerm cwd + git branch (**in-process `.git/HEAD` read — NEVER a `git` subprocess**, see Gotchas) + gh PR (subprocess, 15-min cache). Best-effort, degrades to AX title. Needs **Automation** permission |
 | `Privacy/Crypto.swift` | CryptoKit AES-GCM seal/open + salted hash; key in Keychain |
 | `Storage/Database.swift` | GRDB `DatabasePool`, app-support path, runs migrator |
 | `Storage/Migrations.swift` | `v1_schema` — all 8 tables. **Referenced tables created first** (no forward FKs) |
@@ -76,7 +76,7 @@ NSWorkspace focus + AX title  →  ActivityTracker  →  ActivityStore (async GR
 ## Schema (SQLite, snake_case)
 
 `app_focus` is the spine (one row per (app, title) span; `ended_at NULL` = ongoing,
-counted to `now` at query time; `last_seen_at` heartbeat bumps every poll so the
+counted to `now` at query time; `last_seen_at` heartbeat bumps every 30s so the
 launch-time dangling sweep closes crashed rows at `COALESCE(last_seen_at, started_at)` —
 never at the new launch time). Others: `context_events` (browser/slack, planned),
 `keystroke_buckets` (planned), `captured_text` (opt-in, planned), `projects`,
@@ -105,6 +105,13 @@ encrypted narrative). Free text → `*_enc` BLOB via `Crypto`; numbers stay clea
   shows "Locket wants to control X". Until allowed, ContextResolver returns nil and
   falls back to AX title. Not yet surfaced in the menubar UI (no Automation status dot).
 - iTerm `session.path` needs Shell Integration; gh PR needs `gh` installed + authed.
+- **Never spawn a subprocess whose first filesystem touch is inside a TCC-protected
+  folder** (~/Documents, ~/Desktop, ~/Downloads). The consent dialog blocks the
+  *accessing* process; our kill-timeout terminated it before the user could answer,
+  so TCC never persisted the choice and re-prompted every poll (the old `git -C`
+  branch lookup). Do the first touch in-process (e.g. read `.git/HEAD`) — Locket
+  stays alive through the dialog, the answer sticks, prompt shows once. `gh` runs
+  only after that read succeeds, so it inherits the settled grant.
 - The `--open-dashboard` flag uses an AppKit `NSHostingView` window (test only).
   The real path is the menubar "Open Dashboard" button → SwiftUI `Window` scene.
 - Global no-commit rule applies UNLESS the user explicitly asks (they did for the
