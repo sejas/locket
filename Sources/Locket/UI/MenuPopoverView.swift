@@ -4,6 +4,9 @@ struct MenuPopoverView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
 
+    @State private var todaySeconds: Double?
+    @State private var weekSeconds: Double?
+
     var body: some View {
         @Bindable var model = model
         VStack(alignment: .leading, spacing: 10) {
@@ -15,6 +18,26 @@ struct MenuPopoverView: View {
                     .font(.caption)
                     .foregroundStyle(model.isPaused ? .orange : .green)
             }
+
+            Divider()
+
+            // Active time at a glance — refreshed each time the popover opens.
+            HStack {
+                Text("Active today")
+                Spacer()
+                Text(todaySeconds.map(Format.duration) ?? "–")
+                    .foregroundStyle(.secondary)
+                    .font(.system(.callout, design: .monospaced))
+            }
+            .font(.callout)
+            HStack {
+                Text("This week")
+                Spacer()
+                Text(weekSeconds.map(Format.duration) ?? "–")
+                    .foregroundStyle(.secondary)
+                    .font(.system(.callout, design: .monospaced))
+            }
+            .font(.callout)
 
             Divider()
 
@@ -66,5 +89,17 @@ struct MenuPopoverView: View {
         }
         .padding(12)
         .frame(width: 300)
+        .task { await refreshTotals() }
+    }
+
+    /// One indexed query for the whole week; today is derived from it.
+    private func refreshTotals() async {
+        let now = Date()
+        let today = DateUtils.dayString(now)
+        let week = DateUtils.weekDays(containing: now).map { DateUtils.dayString($0) }
+        guard let totals = try? await ActivityStore().totals(days: week, now: now.timeIntervalSince1970)
+        else { return }
+        weekSeconds = totals.reduce(0) { $0 + $1.seconds }
+        todaySeconds = totals.filter { $0.day == today }.reduce(0) { $0 + $1.seconds }
     }
 }

@@ -165,6 +165,8 @@ private struct WeekView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 200)
             } else {
+                Text("Active: \(Format.duration(model.weekActiveSeconds)) this week")
+                    .font(.subheadline).foregroundStyle(.secondary)
                 chart
                 Divider()
                 totalsList

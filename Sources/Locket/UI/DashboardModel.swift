@@ -95,6 +95,8 @@ final class DashboardModel {
 
     var dayActiveSeconds: Double { dayBlocks.reduce(0) { $0 + $1.duration } }
 
+    var weekActiveSeconds: Double { weekTotals.reduce(0) { $0 + $1.seconds } }
+
     var weekDayLabels: [String] {
         DateUtils.weekDays(containing: date).map { weekdayShort($0) }
     }
